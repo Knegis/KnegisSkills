@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -53,6 +54,47 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("+after", (dest / "changes.diff").read_text())
         self.assertEqual((dest / "source/one.txt").read_text(), "after\n")
         self.assertFalse((dest / "source/unselected").exists())
+
+    def test_cancelled_staged_change(self):
+        self.file.write_text("staged\n")
+        run.git(self.repo, "add", "one.txt")
+        self.file.write_text("before\n")
+        dest = self.out / "snapshot"
+        run.snapshot(self.repo, dest, ["one.txt"], True, "HEAD")
+        self.assertEqual((dest / "changes.diff").read_bytes(), b"")
+        self.assertIn("+staged", (dest / "staged.diff").read_text())
+        self.assertIn("-staged", (dest / "unstaged.diff").read_text())
+        run.snapshot(self.repo, self.out / "index", ["one.txt"], True, "HEAD", "staged")
+        self.assertEqual((self.out / "index/source/one.txt").read_text(), "staged\n")
+
+    def test_pinned_branch_ignores_local_reversal(self):
+        self.file.write_text("committed\n")
+        run.git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "branch")
+        self.file.write_text("before\n")
+        dest = self.out / "branch"
+        run.snapshot(self.repo, dest, ["one.txt"], True, "HEAD^", "committed")
+        self.assertIn("+committed", (dest / "changes.diff").read_text())
+        self.assertEqual((dest / "source/one.txt").read_text(), "committed\n")
+
+    def test_patch_preserves_intentional_whitespace(self):
+        self.file.write_bytes(b"markdown break  \n")
+        base = run.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        run.patch(self.repo, self.out, base, ["one.txt"])
+        self.assertIn(b"+markdown break  ", (self.out / "changes.patch").read_bytes())
+        self.assertIn("one.txt", (self.out / "whitespace.txt").read_text())
+
+    def test_chat_retry_preserves_previous_success(self):
+        ok = {"result": {"status": "complete"}}
+        with patch.object(worker, "call", side_effect=[ok, TimeoutError("timeout"), ok]) as fake:
+            self.execute("chat", {"task": "first"})
+            self.assertEqual(self.execute("chat", {"task": "later"})[0]["state"], "failed")
+            with self.assertRaisesRegex(ValueError, "retry"):
+                self.execute("chat", {"task": "again"})
+            (self.out / "abort").touch()
+            run.execute(self.repo, self.out, "chat", {"task": "again"}, 10, login=lambda cwd: ["fake"], retry=True)
+            ctx = json.loads(fake.call_args.args[4].splitlines()[-1])["context"]
+            self.assertEqual([turn["task"] for turn in ctx["history"]], ["first"])
+            self.assertFalse((self.out / "abort").exists())
 
     def test_deleted(self):
         self.file.unlink()
@@ -129,6 +171,19 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([x["task"] for x in context["history"]], ["initial", "second", "third", "fourth"])
             self.assertTrue((self.out / "chat5/status.json").exists())
 
+    def test_aliased_root(self):
+        alias = self.root / "alias"
+        if os.name == "nt":
+            import subprocess
+            subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                            "New-Item -ItemType Junction -Path ./alias -Target (Resolve-Path ./example).Path | Out-Null"],
+                           cwd=self.root, check=True)
+            self.addCleanup(alias.rmdir)
+        else:
+            alias.symlink_to(self.repo, target_is_directory=True)
+        run.repository_snapshot(alias, self.out / "snapshot")
+        self.assertEqual((self.out / "snapshot/source/one.txt").read_text(), "before\n")
+
     def test_agent_snapshot(self):
         self.file.write_text("local edits")
         (self.repo / ".gitignore").write_text("private.txt\n")
@@ -159,6 +214,10 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(context["omitted_turns"], 1)
             self.assertEqual(context["history"][0]["task"], "second")
 
+    def test_unchanged_review_rejected(self):
+        with self.assertRaisesRegex(ValueError, "No selected changes"):
+            self.execute("review", {"task": "check", "files": ["one.txt"]})
+
     def test_plan_order(self):
         with patch.object(worker, "call", return_value={"result": {"status": "complete"}}):
             self.execute("draft", {"task": "draft"})
@@ -172,6 +231,21 @@ class RunnerTests(unittest.TestCase):
     def test_malformed(self):
         with self.assertRaises(ValueError):
             self.invoke("print('{\"subtype\":\"success\", \"is_error\":false, \"structured_output\":{}}')")
+
+        self.assertEqual(len(list(self.out.glob("rejected-*.json"))), 1)
+
+    def test_nonblank_schema(self):
+        field = worker.schema_for("ask")["properties"]["answer"]
+        self.assertNotRegex("  ", field["pattern"])
+        with self.assertRaises(ValueError):
+            worker.validate("  ", field)
+
+    def test_large_prompt_timeout(self):
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            worker.call([sys.executable, "-c", "import time; time.sleep(5)"], self.repo, self.out,
+                        "ask", "x"*64000, "sonnet", 0.2)
+        self.assertLess(time.monotonic() - start, 3)
 
     def test_missing_status(self):
         with self.assertRaisesRegex(RuntimeError, "incomplete"):

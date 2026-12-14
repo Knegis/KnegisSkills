@@ -132,7 +132,10 @@ def source_file(repo, name):
     return cursor
 
 
-def source_snapshot(repo, evidence):
+def source_snapshot(repo, evidence, overlay=True):
+    evidence_hashes = {str(p): digest(p.read_bytes()) if p.is_file() else "missing" for p in evidence}
+    if not overlay:
+        return {"evidence": evidence_hashes}
     untracked = {}
     for raw in git(repo, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
         if raw:
@@ -143,7 +146,7 @@ def source_snapshot(repo, evidence):
             "index": digest(git(repo, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv")),
             "worktree": digest(git(repo, "diff", "--binary", "--no-ext-diff", "--no-textconv")),
             "untracked": untracked,
-            "evidence": {str(p): digest(p.read_bytes()) if p.is_file() else "missing" for p in evidence}}
+            "evidence": evidence_hashes}
 
 
 def file_hashes(root):
@@ -252,9 +255,9 @@ def initialize(repo, request_file, run=None):
             raise ReviewError("Missing evidence file: " + str(path))
         evidence.append(path)
     selection = select(repo, request.get("selector"))
-    initial = source_snapshot(repo, evidence)
-    patch = diff(repo, selection["base"], selection["head"])
     overlay = selection["include_uncommitted"]
+    initial = source_snapshot(repo, evidence, overlay)
+    patch = diff(repo, selection["base"], selection["head"])
     if overlay and initial["head"] != selection["head"]:
         raise ReviewError("HEAD changed while selecting the uncommitted target")
     staged = git(repo, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv") if overlay else b""
@@ -283,7 +286,7 @@ def initialize(repo, request_file, run=None):
         (inputs / "evidence" / (str(number) + "-" + path.name)).write_bytes(path.read_bytes())
     omissions = materialize(repo, selection["head"], inputs / "source", overlay)
     write_json(inputs / "files.json", {"source": file_hashes(inputs / "source"), "untracked": initial["untracked"] if overlay else {}, "omissions": omissions})
-    if source_snapshot(repo, evidence) != initial:
+    if source_snapshot(repo, evidence, overlay) != initial:
         raise ReviewError("Source changed while freezing review inputs; retained incomplete run at " + str(run))
     state = {"version": 1, "repo": str(repo), "created_at": now(), "selection": selection,
              "source_snapshot": initial, "evidence_files": list(map(str, evidence)),
@@ -299,7 +302,9 @@ def load(run):
 def stale(run, state):
     problems = []
     try:
-        if source_snapshot(Path(state["repo"]), list(map(Path, state["evidence_files"]))) != state["source_snapshot"]:
+        # Older saved runs captured the entire checkout, even for pinned targets.
+        overlay = "head" in state["source_snapshot"]
+        if source_snapshot(Path(state["repo"]), list(map(Path, state["evidence_files"])), overlay) != state["source_snapshot"]:
             problems.append("Repository or evidence changed after capture")
         if file_hashes(Path(run) / "inputs") != state["inputs"]:
             problems.append("Frozen review inputs changed")
@@ -387,9 +392,16 @@ def validate_result(value, request):
         raise ReviewError("needs_input requires a question")
 
 
+def relevant_omissions(state):
+    changed = set(state["selection"]["changed_files"])
+    return [entry for entry in state["omissions"] if entry.rsplit(": ", 1)[0] in changed]
+
+
 def make_prompt(run, state):
     request = read_json(run / "inputs" / "request.json")
     prompt = (HERE.parent / "references" / "review-prompt.md").read_text(encoding="utf-8")
+    if relevant_omissions(state):
+        prompt += "\nChanged paths omitted from the snapshot. Use cannot_assess if no findings. Never use no_findings."
     return (prompt + "\nASSIGNMENT AND CLAUDE'S CLAIMS\n" + json.dumps(request["brief"], ensure_ascii=False)
             + "\nPINNED TARGET\n" + json.dumps(state["selection"])
             + "\nINPUT DIRECTORY\n" + str(run / "inputs")
@@ -459,16 +471,21 @@ def run_worker(spec_file, launcher, dry_run=False, retry=False):
                     kill_tree(process)
                     raise ReviewError("Timed out/interrupted; worker process tree stopped") from None
             events = (attempt_dir / "events.jsonl").read_text(encoding="utf-8", errors="replace")
+            errors = []
             for line in events.splitlines():
                 try:
                     event = json.loads(line)
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") in ("error", "turn.failed"):
+                        errors.append(json.dumps(event.get("error", event.get("message", ""))))
                     if event.get("type") == "turn.completed":
                         attempt["usage"] = event.get("usage", {})
                 except ValueError:
                     pass
             if code:
-                log = events + (attempt_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
-                quota = bool(re.search(r"429|quota|rate.limit|usage.limit", log, re.I))
+                log = "\n".join(errors) + "\n" + (attempt_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+                quota = bool(re.search(r"\b(?:429|quota|rate[ _-]limit|usage[ _-]limit)\b", log, re.I))
                 raise ReviewError("Quota/rate limit; wait for availability, do not retry automatically" if quota else "Codex failed; inspect retained logs")
             problems = stale(run, state)
             if problems:
@@ -477,7 +494,7 @@ def run_worker(spec_file, launcher, dry_run=False, retry=False):
             validate_result(result, read_json(run / "inputs" / "request.json"))
             if result["status"] == "failed":
                 raise ReviewError("Codex reported failed review; raw output retained")
-            if state["omissions"] and result["verdict"] == "no_findings":
+            if relevant_omissions(state) and result["verdict"] == "no_findings":
                 raise ReviewError("Omitted snapshot inputs prevent an unqualified no_findings verdict")
             state["result"] = {"path": str((attempt_dir / "result.json").relative_to(run)), "hash": digest((attempt_dir / "result.json").read_bytes())}
             attempt.update(status=result["status"], finished_at=now())
@@ -596,7 +613,7 @@ def main():
             result = assess(args.run_dir, args.input_file)
         else:
             result = run_worker(args.spec_file, read_json(args.launcher_file), args.dry_run, args.retry)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except (ReviewError, OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)

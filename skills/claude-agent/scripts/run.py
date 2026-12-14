@@ -15,7 +15,9 @@ ROLES = {
     "ask": "Investigate the assignment. Explore source/ as needed and cite file and line evidence.",
     "chat": ("Investigate the assignment using previous turns. Explore source/ as needed and cite "
              "file and line evidence. Report concrete uncertainty and conflicting evidence."),
-    "review": ("Review the frozen diff against the original requirements. Cite concrete regressions "
+    "review": ("Read baseline.json and changes.diff. In working mode also inspect staged.diff and "
+               "unstaged.diff separately, even if they cancel. Review untracked additions in source/. "
+               "Review the frozen diff against the original requirements. Cite concrete regressions "
                "with file and line evidence. Report omissions. Use needs_input for cannot_assess."),
     "draft": "Independently propose an actionable implementation plan, alternatives and tests.",
     "critique": "Compare the independent plans. Challenge both and explain which choices you prefer.",
@@ -60,6 +62,7 @@ def git(root, *args, env=None):
 def paths(root, values):
     if not isinstance(values, list):
         raise ValueError("files must be a list")
+    root = root.resolve()
     result = set()
     for name in values:
         if (not isinstance(name, str) or not name or "\\" in name or ":" in name or "\0" in name
@@ -104,7 +107,7 @@ def repository_snapshot(root, dest):
             "skipped_count": len(manifest["skipped"]), "details": "manifest.json"}
 
 
-def chat_context(run, meta):
+def chat_context(run, meta, retry=False):
     if not (run / "chat").is_dir():
         raise ValueError("Expected a chat run")
     count = 1
@@ -113,52 +116,95 @@ def chat_context(run, meta):
     # Keep the original question and the newest exchanges in the prompt.
     # Full reports remain on disk for Codex to consult.
     history = []
+    successful = 0
     remaining = 64000
     for i in range(count, 0, -1):
         directory = run / ("chat" if i == 1 else f"chat{i}")
-        if i == count and read(directory / "status.json")["state"] not in ("complete", "needs_input"):
-            raise ValueError("Previous chat turn did not complete")
+        state = read(directory / "status.json")["state"]
+        if state == "running":
+            raise ValueError("Chat turn still running")
+        if state == "failed":
+            if i == count and not retry:
+                raise ValueError("Previous chat turn failed. Inspect it before using --retry")
+            continue
+        if retry and i == count and not (run / "abort").exists():
+            raise ValueError("No failed turn to retry")
+        successful += 1
+        if remaining < 0:
+            continue
         turn = {"task": read(directory / "request.json")["task"],
                 "answer": read(directory / "report.json")["result"]}
         remaining -= len(json.dumps(turn, ensure_ascii=False))
         if history and remaining < 0:
-            break
+            continue
         history.append(turn)
     return f"chat{count + 1}", {"snapshot": meta["snapshot"], "original": meta["initial"]["task"],
-                               "history": history[::-1], "omitted_turns": count - len(history)}
+                               "history": history[::-1], "omitted_turns": successful - len(history)}
 
 
-def snapshot(root, dest, files, review, base):
+def snapshot(root, dest, files, review, base, target=None):
+    if target is None:
+        target = "working" if base == "HEAD" else "committed"
     paths(root, files)
     dest.mkdir()
     manifest = {}
     if review:
-        commit = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
         if not files:
             raise ValueError("Select files for review")
-        diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", commit, "--", *files)
-        diff = git(root, *diff_args)
-        (dest / "changes.diff").write_bytes(diff)
+        commit = git(root, "rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
+        head = git(root, "rev-parse", "HEAD").decode().strip()
+        diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames")
+        def capture():
+            def delta(*args):
+                return git(root, *diff, *args, "--", *files)
+            if target == "committed":
+                return {"changes.diff": delta(commit, head)}
+            if target == "staged":
+                return {"changes.diff": delta("--cached", head)}
+            return {"changes.diff": delta(commit), "staged.diff": delta("--cached", head),
+                    "unstaged.diff": delta()}
+        patches = capture()
+        for filename, patch_data in patches.items():
+            (dest / filename).write_bytes(patch_data)
+        save(dest / "baseline.json", {"commit": commit, "head": head, "target": target})
+
     for name in files:
         p = root / name
         out = dest / "source" / name
-        if not p.exists():
-            if not review or not git(root, "ls-tree", commit, "--", name).startswith(b"100"):
+        if review and target != "working":
+            entry = (git(root, "ls-tree", head, "--", name) if target == "committed"
+                     else git(root, "ls-files", "--stage", "--", name))
+            if not entry:
+                if not git(root, "ls-tree", commit, "--", name).startswith(b"100"):
+                    raise ValueError(f"Missing target file: {name}")
+                manifest[name] = "deleted"
+                continue
+            if not entry.startswith(b"100") or (target == "staged" and entry.split(b"\t")[0].split()[-1] != b"0"):
+                raise ValueError(f"Expected regular resolved file: {name}")
+            oid = entry.split()[2 if target == "committed" else 1].decode()
+            data = git(root, "cat-file", "blob", oid)
+        elif not p.exists():
+            if not review or not (git(root, "ls-tree", commit, "--", name).startswith(b"100")
+                                  or git(root, "ls-files", "--", name)):
                 raise ValueError(f"Missing file: {name}")
             manifest[name] = "deleted"
             continue
-        data = p.read_bytes()
+        else:
+            data = p.read_bytes()
         if b"\0" in data:
             raise ValueError(f"Binary input: {name}")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
-        manifest[name] = "current"
-        if review and not git(root, "ls-files", "--", name):
+        manifest[name] = target if review else "current"
+        if review and target == "working" and not git(root, "ls-files", "--", name):
             manifest[name] = "untracked, review full file"
     if review:
-        if git(root, *diff_args) != diff:
+        if capture() != patches or git(root, "rev-parse", "HEAD").decode().strip() != head:
             raise ValueError("Changes drifted during snapshot creation")
-        save(dest / "baseline.json", {"commit": commit})
+        if not any(patches.values()) and not any(v.startswith("untracked") for v in manifest.values()):
+            raise ValueError("No selected changes to review")
+        if target != "working":
+            return manifest
     for name in paths(root, files):
         source = root / name
         frozen = dest / "source" / name
@@ -180,7 +226,12 @@ def patch(tree, directory, base, files):
     if not changed or changed.difference(files):
         raise ValueError(f"Empty or out-of-scope change set: {sorted(changed)}")
     git(tree, "add", "-A", "--", *sorted(changed), env=env)
-    git(tree, "diff", "--cached", "--check", base, env=env)
+    check = subprocess.run(["git", "diff", "--cached", "--check", base], cwd=tree, env=env,
+                           stdout=subprocess.PIPE, timeout=90)
+    if check.returncode not in (0, 2):
+        check.check_returncode()
+    if check.returncode:
+        (directory / "whitespace.txt").write_bytes(check.stdout)
     data = git(tree, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base, env=env)
     if not data:
         raise ValueError("Empty patch")
@@ -213,6 +264,8 @@ def run_job(root, run, exe, role, job, base, timeout, prior, slot):
             raise RuntimeError("Aborted")
         if state == "complete" and role == "implement":
             report["changed"] = patch(cwd, directory, base, job["files"])
+            if (directory / "whitespace.txt").exists():
+                report["warning"] = "Review git diff --check diagnostics in whitespace.txt"
         result = {"state": state, **report}
     except Exception as exc:
         result = {"state": "failed", "error": str(exc)}
@@ -221,7 +274,7 @@ def run_job(root, run, exe, role, job, base, timeout, prior, slot):
 
 
 
-def execute(root, run, role, request, timeout, login=worker.login, request_base="HEAD"):
+def execute(root, run, role, request, timeout, login=worker.login, request_base="HEAD", target=None, retry=False):
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object")
     jobs = request["workers"] if role == "implement" else [request]
@@ -246,7 +299,9 @@ def execute(root, run, role, request, timeout, login=worker.login, request_base=
         if meta["root"] != str(root) or owned:
             raise ValueError("Follow-ups require the same root and no new files")
         if role == "chat":
-            slot, prior = chat_context(run, meta)
+            slot, prior = chat_context(run, meta, retry)
+            if retry:
+                (run / "abort").unlink(missing_ok=True)
             jobs[0]["model"] = meta["initial"]["model"]
         else:
             previous = PREVIOUS[role]
@@ -265,7 +320,7 @@ def execute(root, run, role, request, timeout, login=worker.login, request_base=
         elif role in ("ask", "chat") and "files" not in request:
             prior["snapshot"] = repository_snapshot(root, run / "snapshot")
         else:
-            prior["snapshot"] = snapshot(root, run / "snapshot", owned, role == "review", request_base)
+            prior["snapshot"] = snapshot(root, run / "snapshot", owned, role == "review", request_base, target)
         save(run / "meta.json", {"initial": request, "root": str(root), "base": base, **prior})
     exe = login(run)
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
@@ -283,10 +338,18 @@ def main():
     parser.add_argument("role", choices=[*ROLES, "status", "abort"])
     parser.add_argument("request", nargs="?", type=Path)
     parser.add_argument("--run", type=Path)
-    parser.add_argument("--base", default="HEAD")
+    parser.add_argument("--base")
+    parser.add_argument("--target", choices=("working", "staged", "committed"))
+    parser.add_argument("--retry", action="store_true")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
-    if args.timeout <= 0 or (args.base != "HEAD" and args.role != "review"):
+    if args.retry and (args.role != "chat" or not args.run):
+        parser.error("--retry requires chat --run")
+    if args.target == "committed" and not args.base:
+        parser.error("--target committed requires --base")
+    if args.base and args.target in ("working", "staged"):
+        parser.error("--base selects committed changes only")
+    if args.timeout <= 0 or ((args.base or args.target) and args.role != "review"):
         parser.error("Use positive timeout and --base only for review")
     if args.run:
         run = args.run.resolve()
@@ -306,7 +369,8 @@ def main():
         run = Path(tempfile.mkdtemp(prefix="claude-run-")).resolve()
     print(f"Run directory: {run}", file=sys.stderr, flush=True)
     request = read(args.request) if args.request else json.load(sys.stdin)
-    results = execute(Path.cwd(), run, args.role, request, args.timeout, request_base=args.base)
+    results = execute(Path.cwd(), run, args.role, request, args.timeout, request_base=args.base or "HEAD",
+                      target=args.target or ("committed" if args.base else "working"), retry=args.retry)
     print(json.dumps(results, indent=2))
     return 0 if all(r["state"] == "complete" for r in results) else 1
 

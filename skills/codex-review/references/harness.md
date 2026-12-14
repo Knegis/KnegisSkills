@@ -65,7 +65,7 @@ source tree or modify the frozen `inputs/`.
 The source snapshot is assembled from pinned raw Git blobs without hooks,
 checkout filters or submodule updates. Selected working-tree files overlay it
 when requested. Symlinks, junctions and submodules are not followed; omissions
-are reported and prevent an unqualified clean verdict. Ignored files and
+are reported. An omitted changed path prevents a clean verdict. Ignored files and
 unselected working changes are excluded. Snapshotting is not a build setup:
 dependencies may be unavailable and checks must report that limitation.
 
@@ -148,7 +148,9 @@ only when Codex reported none. The original report remains unchanged.
 
 `report.md` presents scope, commits, Codex findings, requirement coverage, actual
 checks, limitations and Claude's dispositions. Status launches no model and
-rechecks source, evidence, frozen inputs and saved result/assessment hashes.
+rechecks evidence, frozen inputs and saved result/assessment hashes. Only runs
+including uncommitted changes also track live checkout drift. Committed
+reviews remain scoped to the captured revisions.
 Always check status before presenting an old report as current. Changes produce
 stale status without resetting user work or deleting review history. A report
 with pending assessment must be described as such. No source/configuration,

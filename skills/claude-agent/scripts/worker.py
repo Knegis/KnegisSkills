@@ -5,12 +5,13 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 
 
 def schema_for(role):
     # This small schema subset also drives local validation, without dependencies.
-    string = {"type": "string"}
+    string = {"type": "string", "pattern": r"\S"}
 
     def obj(**fields):
         return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
@@ -94,25 +95,41 @@ def call(exe, cwd, run, role, prompt, model, timeout):
             "--output-format", "json", "--json-schema", json.dumps(schema)]
     args += ["--no-session-persistence"]
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    # A full stdin pipe can block communicate() on Windows before timeout handling.
+    with tempfile.TemporaryFile() as prompt_file:
+        prompt_file.write(prompt.encode())
+        prompt_file.seek(0)
+        output, err, code = communicate(args, cwd, run, prompt_file, deadline)
+    if code:
+        raise RuntimeError(f"Claude exited {code}: " + (err or output).decode(errors="replace")[:400])
+    try:
+        return parse_response(output, role, model, schema)
+    except (ValueError, RuntimeError):
+        with tempfile.NamedTemporaryFile(dir=run, prefix="rejected-", suffix=".json", delete=False) as raw:
+            raw.write(output)
+        raise
+
+
+def communicate(args, cwd, run, prompt_file, deadline):
+    with subprocess.Popen(args, cwd=cwd, stdin=prompt_file, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, start_new_session=os.name != "nt") as proc:
         try:
-            data = prompt.encode()
             while True:
                 if (run / "abort").exists():
                     raise RuntimeError("Aborted")
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Claude timed out")
                 try:
-                    output, err = proc.communicate(data, timeout=0.5)
-                    break
+                    output, err = proc.communicate(timeout=min(0.5, max(0, deadline - time.monotonic())))
+                    return output, err, proc.returncode
                 except subprocess.TimeoutExpired:
-                    data = None
+                    continue
         except BaseException:
             terminate(proc)
             raise
-    if proc.returncode:
-        raise RuntimeError(f"Claude exited {proc.returncode}: " + (err or output).decode(errors="replace")[:400])
+
+
+def parse_response(output, role, model, schema):
     envelope = json.loads(output)
     if (not isinstance(envelope, dict) or envelope.get("subtype") != "success"
             or envelope.get("is_error") is not False or envelope.get("permission_denials")):

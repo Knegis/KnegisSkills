@@ -209,6 +209,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
             self.run_review(run)
 
     def test_stale_source_and_tampered_inputs(self):
+        self.request["selector"]["include_uncommitted"] = True
         run = self.initialize()
         (self.repo / "app.py").write_text("later\n")
         self.assertEqual(r.status(run)["review_status"], "stale")
@@ -219,6 +220,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         self.assertTrue(any("Frozen" in p for p in r.stale(run, r.load(run))))
 
     def test_source_changes_during_review_cannot_be_clean(self):
+        self.request["selector"]["include_uncommitted"] = True
         run = self.initialize()
         with patch.dict(os.environ, {"REVIEW_FIXTURE_MODE": "mutate", "REVIEW_FIXTURE_SOURCE": str(self.repo / "app.py")}):
             with self.assertRaisesRegex(r.ReviewError, "Stale"):
@@ -324,22 +326,48 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":10,"output_tok
         run = self.initialize()
         self.assertTrue((run / "inputs/source/app.py").exists())
 
-    def test_resolver_parity_and_schema(self):
-        resolver = (r.HERE / "codex-cli.ps1").read_bytes()
+    def test_pinned_review_ignores_unrelated_edits(self):
+        run = self.initialize()
+        (self.repo / "unrelated").write_text("new")
+        (self.repo / "app.py").write_text("other edits")
+        self.assertEqual(self.run_review(run)["verdict"], "no_findings")
+
+    def test_unrelated_gitlink_does_not_block_clean_review(self):
+        r.git(self.repo, "update-index", "--add", "--cacheinfo", "160000", self.head, "dependency")
+        r.git(self.repo, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "link")
+        (self.repo / "app.py").write_text("pass\n")
+        r.git(self.repo, "add", "app.py")
+        r.git(self.repo, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "app")
+        run = self.initialize()
+        self.assertTrue(r.load(run)["omissions"])
+        self.assertEqual(self.run_review(run)["verdict"], "no_findings")
+
+    def test_no_quota_false_positive(self):
+        self.fake.write_text('import sys; print("429 quota"); print("line 14290",file=sys.stderr); sys.exit(1)')
+        with self.assertRaisesRegex(r.ReviewError, "Codex failed"):
+            self.run_review(self.initialize())
+
+    def test_resolver_parity(self):
+        resolver = (r.HERE / "codex-cli.ps1").read_text(encoding="utf-8")
         for sibling in ("codex-planner", "codex-orchestrator"):
             other = r.HERE.parent.parent / sibling / "scripts/codex-cli.ps1"
             if other.exists():
-                self.assertEqual(resolver, other.read_bytes())
+                self.assertEqual(resolver, other.read_text(encoding="utf-8"))
+
+    def test_schema(self):
         r.validate_result(clean_result(), self.request)
         r.validate_result(finding_result(), self.request)
 
     @unittest.skipUnless(os.name == "nt", "Windows wrapper check")
     def test_powershell_status_wrapper(self):
+        (self.repo / "app.py").write_text("pass\n")
+        self.commit("Unicode \U0001f600")
         run = self.initialize()
         result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(r.HERE / "review-run.ps1"),
                                  "-Action", "status", "-RunDir", str(run)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["review_status"], "pending")
+        self.assertIn("\U0001f600", json.loads(result.stdout)["selection"]["commits"][0])
 
 
 if __name__ == "__main__":
